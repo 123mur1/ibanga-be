@@ -128,10 +128,13 @@ describe('TripUpdatesService', () => {
       },
       user: { findUnique: jest.fn().mockResolvedValue({ name: 'Eric' }) },
       operationsRecord: {
-        // The driver profile drives truck T; there is no shipment record to update.
-        findMany: jest
-          .fn()
-          .mockResolvedValue([{ data: { assignedTruckId: 'T' } }]),
+        // An approved driver profile drives truck T; there is no shipment record to update.
+        findMany: jest.fn().mockResolvedValue([
+          {
+            recordId: 'D',
+            data: { assignedTruckId: 'T', verification: 'APPROVED' },
+          },
+        ]),
         findUnique: jest.fn().mockResolvedValue(null),
         createMany: jest.fn().mockResolvedValue({ count: 1 }),
       },

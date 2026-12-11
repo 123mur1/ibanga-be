@@ -1,14 +1,16 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import { BookingStatus, UserRole } from '@prisma/client';
 import { decodeDataUrl } from '../common/data-url';
-import { notify } from '../common/notify';
+import { activeAdminIds, notify, type Notice } from '../common/notify';
 import { PrismaService } from '../prisma/prisma.service';
-import { type Actor, drivesTruck } from './booking-access';
+import { type Actor, drivesTruck, truckDriverUserIds } from './booking-access';
+import { ReviewBookingDocumentDto } from './dto/review-booking-document.dto';
 import { UploadBookingDocumentDto } from './dto/upload-booking-document.dto';
 
 const ALLOWED_TYPES = new Set([
@@ -24,10 +26,40 @@ const KIND_LABEL: Record<string, string> = {
   OTHER: 'supporting',
 };
 
+export const REQUIRED_DOCUMENT_KINDS = ['CARGO', 'TAX'] as const;
+export type DocumentReviewStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
+
 /**
- * Cargo and tax documents for a booking. The importer uploads them after paying the deposit and
- * before the trip starts (the trip cannot start without a cargo and a tax document). The owner,
- * the truck's driver and administrators can read them.
+ * Where a booking's required documents stand: kinds with no usable upload (none, or only
+ * rejected ones) and kinds uploaded but not yet approved by an administrator.
+ */
+export async function documentReadiness(
+  prisma: Pick<PrismaService, 'bookingDocument'>,
+  bookingId: string,
+) {
+  const rows = await prisma.bookingDocument.findMany({
+    where: { bookingId },
+    select: { kind: true, status: true },
+  });
+  const missing = REQUIRED_DOCUMENT_KINDS.filter(
+    (kind) =>
+      !rows.some((row) => row.kind === kind && row.status !== 'REJECTED'),
+  );
+  const inReview = REQUIRED_DOCUMENT_KINDS.filter(
+    (kind) =>
+      !missing.includes(kind) &&
+      !rows.some((row) => row.kind === kind && row.status === 'APPROVED'),
+  );
+  return { missing, inReview, ready: !missing.length && !inReview.length };
+}
+
+const kindList = (kinds: readonly string[]) =>
+  kinds.map((kind) => KIND_LABEL[kind] ?? kind).join(' and ');
+
+/**
+ * Cargo and tax documents for a booking. The importer uploads them after paying the deposit; an
+ * administrator checks each one; the trip starts only once a cargo and a tax document are
+ * approved. The owner, the truck's driver and administrators can read them.
  */
 @Injectable()
 export class BookingDocumentsService {
@@ -41,7 +73,8 @@ export class BookingDocumentsService {
         status: true,
         importerId: true,
         truckId: true,
-        truck: { select: { ownerId: true } },
+        cargoType: true,
+        truck: { select: { ownerId: true, plateNumber: true } },
         payment: { select: { status: true } },
       },
     });
@@ -109,69 +142,163 @@ export class BookingDocumentsService {
         mimeType: decoded.contentType,
         sizeBytes: decoded.body.length,
         dataUrl: dto.dataUrl,
+        status: 'PENDING',
       },
       omit: { dataUrl: true },
     });
 
-    const kinds = await this.prisma.bookingDocument.findMany({
-      where: { bookingId },
-      select: { kind: true },
-      distinct: ['kind'],
-    });
-    const ready = ['CARGO', 'TAX'].every((kind) =>
-      kinds.some((row) => row.kind === kind),
-    );
-    const drivers = await this.prisma.operationsRecord.findMany({
-      where: {
-        domain: 'drivers',
-        data: { path: ['assignedTruckId'], equals: booking.truckId },
-      },
-      select: { data: true },
-    });
-    const driverIds = drivers.flatMap((record) => {
-      const data = record.data as { userId?: unknown };
-      return typeof data.userId === 'string' ? [data.userId] : [];
-    });
-    const body = ready
-      ? `The importer uploaded the cargo and tax documents for booking ${bookingId}. The trip can start.`
-      : `The importer uploaded "${created.name}" (${KIND_LABEL[dto.kind]} document) for booking ${bookingId}.`;
+    const { missing } = await documentReadiness(this.prisma, bookingId);
+    const label = `${KIND_LABEL[dto.kind]} document`;
+    const admins = await activeAdminIds(this.prisma);
     await notify(this.prisma, [
       {
         userId: booking.importerId,
         category: 'BOOKING',
-        title: ready
-          ? 'Cargo and tax documents uploaded'
-          : 'Booking document uploaded',
-        body: ready
-          ? `Your cargo and tax documents are uploaded. The owner or driver can now start the trip.`
-          : `Your "${created.name}" document was uploaded successfully.`,
+        title: 'Document received: iBanga is checking it',
+        body: missing.length
+          ? `"${created.name}" (${label}) was uploaded. Still needed: the ${kindList(missing)} documents. iBanga checks each document before the trip can start.`
+          : `"${created.name}" (${label}) was uploaded. iBanga checks your documents before the trip can start; you are told as soon as they are approved.`,
         href: `/dashboard/importer/bookings/${bookingId}`,
         searchText: bookingId,
       },
       {
         userId: booking.truck.ownerId,
         category: 'BOOKING',
-        title: ready
-          ? 'Cargo and tax documents ready: the trip can start'
-          : `New ${KIND_LABEL[dto.kind]} document for a booking`,
-        body,
+        title: `New ${label} for a booking`,
+        body: `The importer uploaded "${created.name}" for booking ${bookingId}. iBanga checks it before the trip can start.`,
         href: `/dashboard/owner/bookings/${bookingId}`,
         searchText: bookingId,
       },
-      ...driverIds.map((userId) => ({
+      ...admins.map((userId) => ({
         userId,
         category: 'BOOKING',
-        title: ready
-          ? 'Cargo documents ready for your trip'
-          : 'New booking document',
-        body: ready
-          ? `The cargo and tax documents for booking ${bookingId} are ready.`
-          : `The importer uploaded "${created.name}" (${KIND_LABEL[dto.kind]} document) for booking ${bookingId}.`,
-        href: `/dashboard/driver`,
+        title: 'Booking document to check',
+        body: `"${created.name}" (${label}) for booking ${bookingId} (${booking.cargoType}, truck ${booking.truck.plateNumber}) needs your review.`,
+        href: '/dashboard/admin/approvals',
         searchText: bookingId,
       })),
     ]);
     return created;
+  }
+
+  /** An administrator approves or rejects one document. */
+  async review(
+    actor: Actor,
+    bookingId: string,
+    documentId: string,
+    dto: ReviewBookingDocumentDto,
+  ) {
+    if (actor.role !== UserRole.ADMIN) {
+      throw new ForbiddenException(
+        'Only an administrator can approve booking documents.',
+      );
+    }
+    const booking = await this.booking(actor, bookingId);
+    if (booking.status !== BookingStatus.ACCEPTED) {
+      throw new BadRequestException(
+        'Documents are reviewed while the booking waits to start.',
+      );
+    }
+    const document = await this.prisma.bookingDocument.findFirst({
+      where: { id: documentId, bookingId },
+      select: { id: true, name: true, kind: true, status: true },
+    });
+    if (!document) throw new NotFoundException('Document not found.');
+    if (document.status !== 'PENDING') {
+      throw new ConflictException('This document has already been reviewed.');
+    }
+    const reason = dto.reason?.trim();
+    if (!dto.approve && (!reason || reason.length < 5)) {
+      throw new BadRequestException({
+        message: 'Tell the importer why the document was rejected.',
+        fieldErrors: { reason: 'Enter a reason of at least 5 characters.' },
+      });
+    }
+    const status: DocumentReviewStatus = dto.approve ? 'APPROVED' : 'REJECTED';
+    const updated = await this.prisma.bookingDocument.update({
+      where: { id: documentId },
+      data: {
+        status,
+        reviewedAt: new Date(),
+        reviewedById: actor.id,
+        rejectionReason: dto.approve ? null : reason,
+      },
+      omit: { dataUrl: true },
+    });
+
+    const label = `${KIND_LABEL[document.kind]} document`;
+    const notices: Notice[] = [];
+    if (!dto.approve) {
+      notices.push(
+        {
+          userId: booking.importerId,
+          category: 'BOOKING',
+          title: 'A document was rejected: upload a new one',
+          body: `"${document.name}" (${label}) was not accepted: ${reason}. Upload a corrected document so the trip can start.`,
+          href: `/dashboard/importer/bookings/${bookingId}`,
+          searchText: bookingId,
+        },
+        {
+          userId: booking.truck.ownerId,
+          category: 'BOOKING',
+          title: 'Booking document rejected',
+          body: `iBanga rejected "${document.name}" for booking ${bookingId}. The importer has been asked for a corrected document.`,
+          href: `/dashboard/owner/bookings/${bookingId}`,
+          searchText: bookingId,
+        },
+      );
+    } else {
+      const { ready, missing, inReview } = await documentReadiness(
+        this.prisma,
+        bookingId,
+      );
+      if (ready) {
+        const drivers = await truckDriverUserIds(this.prisma, booking.truckId);
+        notices.push(
+          {
+            userId: booking.importerId,
+            category: 'BOOKING',
+            title: 'Documents approved: your trip can start',
+            body: `iBanga approved your cargo and tax documents for booking ${bookingId}. The owner or driver can now start the trip.`,
+            href: `/dashboard/importer/bookings/${bookingId}`,
+            searchText: bookingId,
+          },
+          {
+            userId: booking.truck.ownerId,
+            category: 'BOOKING',
+            title: 'Documents approved: the trip can start',
+            body: `The cargo and tax documents for booking ${bookingId} are approved. You or your driver can start the trip.`,
+            href: `/dashboard/owner/bookings/${bookingId}`,
+            searchText: bookingId,
+          },
+          ...drivers.map((userId) => ({
+            userId,
+            category: 'BOOKING',
+            title: 'Documents approved for your trip',
+            body: `The cargo and tax documents for booking ${bookingId} are approved. You can start the trip at pickup.`,
+            href: '/dashboard/driver',
+            searchText: bookingId,
+          })),
+        );
+      } else {
+        const waiting = [
+          missing.length ? `still to upload: ${kindList(missing)}` : '',
+          inReview.length ? `still being checked: ${kindList(inReview)}` : '',
+        ]
+          .filter(Boolean)
+          .join('; ');
+        notices.push({
+          userId: booking.importerId,
+          category: 'BOOKING',
+          title: 'Document approved',
+          body: `"${document.name}" (${label}) was approved. Before the trip can start: ${waiting}.`,
+          href: `/dashboard/importer/bookings/${bookingId}`,
+          searchText: bookingId,
+        });
+      }
+    }
+    await notify(this.prisma, notices);
+    return updated;
   }
 
   async remove(actor: Actor, bookingId: string, documentId: string) {
@@ -186,21 +313,15 @@ export class BookingDocumentsService {
     }
     const document = await this.prisma.bookingDocument.findFirst({
       where: { id: documentId, bookingId },
-      select: { name: true, kind: true },
+      select: { name: true, kind: true, status: true },
     });
     if (!document) throw new NotFoundException('Document not found.');
+    if (document.status === 'APPROVED') {
+      throw new BadRequestException(
+        'This document has been approved and is kept on the booking. Contact support to change it.',
+      );
+    }
     await this.prisma.bookingDocument.delete({ where: { id: documentId } });
-    const drivers = await this.prisma.operationsRecord.findMany({
-      where: {
-        domain: 'drivers',
-        data: { path: ['assignedTruckId'], equals: booking.truckId },
-      },
-      select: { data: true },
-    });
-    const driverIds = drivers.flatMap((record) => {
-      const data = record.data as { userId?: unknown };
-      return typeof data.userId === 'string' ? [data.userId] : [];
-    });
     await notify(this.prisma, [
       {
         userId: booking.importerId,
@@ -218,14 +339,6 @@ export class BookingDocumentsService {
         href: `/dashboard/owner/bookings/${bookingId}`,
         searchText: bookingId,
       },
-      ...driverIds.map((userId) => ({
-        userId,
-        category: 'BOOKING',
-        title: 'Booking document removed',
-        body: `The importer removed "${document.name}" from booking ${bookingId}.`,
-        href: `/dashboard/driver`,
-        searchText: bookingId,
-      })),
     ]);
     return { removed: true };
   }

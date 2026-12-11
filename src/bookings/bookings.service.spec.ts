@@ -45,9 +45,10 @@ describe('BookingsService', () => {
       bookingPayment: { findUnique: jest.fn() },
       // Cargo and tax documents are in, so trips may start unless a test says otherwise.
       bookingDocument: {
-        findMany: jest
-          .fn()
-          .mockResolvedValue([{ kind: 'CARGO' }, { kind: 'TAX' }]),
+        findMany: jest.fn().mockResolvedValue([
+          { kind: 'CARGO', status: 'APPROVED' },
+          { kind: 'TAX', status: 'APPROVED' },
+        ]),
       },
       operationsRecord: {
         createMany: jest.fn().mockResolvedValue({ count: 2 }),
@@ -309,6 +310,28 @@ describe('BookingsService', () => {
     await expect(
       service.update(owner, 'booking-1', { status: BookingStatus.IN_PROGRESS }),
     ).rejects.toThrow('tax documents');
+    expect(prisma.booking.update).not.toHaveBeenCalled();
+  });
+
+  it('does not start a trip until an administrator approves the documents', async () => {
+    prisma.booking.findUnique.mockResolvedValue({
+      id: 'booking-1',
+      importerId: importer.id,
+      truckId: 'truck-1',
+      truck: { ownerId: owner.id },
+      status: BookingStatus.ACCEPTED,
+      agreedPriceRwf: 80000,
+      payment: { status: 'FUNDED' },
+    });
+    prisma.bookingPayment.findUnique.mockResolvedValue({ status: 'FUNDED' });
+    prisma.bookingDocument.findMany.mockResolvedValue([
+      { kind: 'CARGO', status: 'APPROVED' },
+      { kind: 'TAX', status: 'PENDING' },
+    ]);
+
+    await expect(
+      service.update(owner, 'booking-1', { status: BookingStatus.IN_PROGRESS }),
+    ).rejects.toThrow('still checking');
     expect(prisma.booking.update).not.toHaveBeenCalled();
   });
 

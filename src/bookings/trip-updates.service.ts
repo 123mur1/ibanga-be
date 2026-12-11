@@ -8,7 +8,7 @@ import { BookingStatus, Prisma, UserRole } from '@prisma/client';
 import { notify, type Notice } from '../common/notify';
 import { PaymentsService } from '../payments/payments.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { type Actor, drivesTruck } from './booking-access';
+import { type Actor, drivesTruck, truckDriverUserIds } from './booking-access';
 import { BookingsService } from './bookings.service';
 import { DelayDecisionDto, TripUpdateDto } from './dto/trip-update.dto';
 
@@ -527,17 +527,7 @@ export class TripUpdatesService {
     });
   }
 
-  private async driverUserIds(truckId: string): Promise<string[]> {
-    const drivers = await this.prisma.operationsRecord.findMany({
-      where: {
-        domain: 'drivers',
-        data: { path: ['assignedTruckId'], equals: truckId },
-      },
-      select: { data: true },
-    });
-    return drivers.flatMap((record) => {
-      const data = record.data as Prisma.JsonObject;
-      return typeof data.userId === 'string' ? [data.userId] : [];
-    });
+  private driverUserIds(truckId: string): Promise<string[]> {
+    return truckDriverUserIds(this.prisma, truckId);
   }
 }

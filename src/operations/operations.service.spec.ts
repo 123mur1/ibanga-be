@@ -209,6 +209,7 @@ describe('OperationsService', () => {
         ownerId,
         userId: 'driver-user-1',
         name: 'Driver One',
+        verification: 'APPROVED',
       },
     });
     prisma.truck.findUnique.mockResolvedValue({

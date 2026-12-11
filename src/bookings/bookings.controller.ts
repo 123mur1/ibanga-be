@@ -13,10 +13,13 @@ import {
 import { UserRole } from '@prisma/client';
 import type { Response } from 'express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { Roles } from '../auth/roles.decorator';
+import { RolesGuard } from '../auth/roles.guard';
 import { PayBookingDto } from '../payments/wallet.dto';
 import { BookingDocumentsService } from './booking-documents.service';
 import { BookingsService } from './bookings.service';
 import { TripUpdatesService } from './trip-updates.service';
+import { ReviewBookingDocumentDto } from './dto/review-booking-document.dto';
 import { UploadBookingDocumentDto } from './dto/upload-booking-document.dto';
 import { DelayDecisionDto, TripUpdateDto } from './dto/trip-update.dto';
 import { CreateBookingDto } from './dto/create-booking.dto';
@@ -89,6 +92,19 @@ export class BookingsController {
       `inline; filename="${file.name.replace(/[^\w.\- ]+/g, '_')}"`,
     );
     res.send(file.body);
+  }
+
+  /** An administrator approves or rejects a cargo or tax document before the trip starts. */
+  @Patch(':id/documents/:documentId/review')
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.ADMIN)
+  reviewDocument(
+    @Req() req: AuthedRequest,
+    @Param('id') id: string,
+    @Param('documentId') documentId: string,
+    @Body() dto: ReviewBookingDocumentDto,
+  ) {
+    return this.documents.review(req.user, id, documentId, dto);
   }
 
   @Delete(':id/documents/:documentId')

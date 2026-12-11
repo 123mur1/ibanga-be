@@ -23,7 +23,12 @@ import {
 } from '../trucks/availability';
 import { quoteTrip } from './trip-quote';
 import { paymentWindowMinutes, windowLabel } from './payment-window';
-import { driverTruckIds, drivesTruck } from './booking-access';
+import { documentReadiness } from './booking-documents.service';
+import {
+  driverTruckIds,
+  drivesTruck,
+  truckDriverUserIds,
+} from './booking-access';
 import type { PayBookingDto } from '../payments/wallet.dto';
 import {
   assertTruckVerified,
@@ -43,7 +48,6 @@ const EXPIRY_SWEEP_MS = 30_000;
 export { paymentWindowMinutes };
 
 /** Document kinds the importer must upload before the trip can start. */
-export const REQUIRED_DOCUMENT_KINDS = ['CARGO', 'TAX'] as const;
 
 type CancelledBooking = {
   id: string;
@@ -627,19 +631,17 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
           'The importer must pay the 50% deposit before the trip starts.',
         );
       }
-      const kinds = await this.prisma.bookingDocument.findMany({
-        where: { bookingId: id },
-        select: { kind: true },
-        distinct: ['kind'],
-      });
-      const missing = REQUIRED_DOCUMENT_KINDS.filter(
-        (kind) => !kinds.some((document) => document.kind === kind),
-      );
-      if (missing.length) {
+      const documents = await documentReadiness(this.prisma, id);
+      if (documents.missing.length) {
         throw new BadRequestException(
-          `The importer must upload the ${missing
+          `The importer must upload the ${documents.missing
             .map((kind) => (kind === 'CARGO' ? 'cargo' : 'tax'))
             .join(' and ')} documents before the trip starts.`,
+        );
+      }
+      if (documents.inReview.length) {
+        throw new BadRequestException(
+          'iBanga is still checking the cargo and tax documents. The trip can start once they are approved.',
         );
       }
     }
@@ -769,17 +771,10 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
         dto.status === BookingStatus.DELIVERED ||
         dto.status === BookingStatus.COMPLETED
       ) {
-        const driverRecords = await this.prisma.operationsRecord.findMany({
-          where: {
-            domain: 'drivers',
-            data: { path: ['assignedTruckId'], equals: booking.truckId },
-          },
-          select: { data: true },
-        });
-        const driverIds = driverRecords.flatMap((record) => {
-          const data = record.data as Prisma.JsonObject;
-          return typeof data.userId === 'string' ? [data.userId] : [];
-        });
+        const driverIds = await truckDriverUserIds(
+          this.prisma,
+          booking.truckId,
+        );
         await notify(
           this.prisma,
           driverIds.map((userId) => ({

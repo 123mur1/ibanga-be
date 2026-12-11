@@ -27,6 +27,7 @@ import { CreateDriverDto } from './dto/create-driver.dto';
 import { PrismaService } from '../prisma/prisma.service';
 import { UserSessionCache } from '../prisma/user-session-cache';
 import { assertTruckVerified } from '../trucks/truck-verification';
+import { driverCleared } from '../bookings/booking-access';
 import { notify, type Notice } from '../common/notify';
 
 export type OperationsActor = { id: string; role: UserRole };
@@ -415,6 +416,17 @@ export class OperationsService {
     if (typeof driverData.userId !== 'string') {
       throw new BadRequestException(
         'This driver does not have a sign-in account.',
+      );
+    }
+    const opening =
+      data.status === undefined ||
+      data.status === 'ACTIVE' ||
+      data.status === 'UPCOMING';
+    if (opening && !driverCleared(driverData)) {
+      throw new BadRequestException(
+        driverData.status === 'SUSPENDED'
+          ? 'This driver is suspended and cannot be assigned.'
+          : 'iBanga has not approved this driver yet. Assign them once an administrator approves their profile.',
       );
     }
 
@@ -1645,7 +1657,7 @@ export class OperationsService {
     // A truck profile belongs to whoever owns the truck now; that is checked below.
     if (domain !== 'truck-profiles') this.assertOwner(existing, actor);
     if (domain === 'drivers') {
-      return this.updateDriverRecord(recordId, existing, dto);
+      return this.updateDriverRecord(actor, recordId, existing, dto);
     }
     let data = this.normalizeData(domain, dto.data, actor, recordId);
     if (domain === 'documents') data = this.keepStoredFile(data, existing.data);
@@ -1789,7 +1801,48 @@ export class OperationsService {
     return updated.data;
   }
 
+  /** Tells the driver and their owner what the administrator decided. */
+  private async notifyDriverVerification(
+    recordId: string,
+    data: OperationsRecordData,
+    ownerId: string,
+  ) {
+    const name = typeof data.name === 'string' ? data.name : 'The driver';
+    const note =
+      typeof data.verificationNote === 'string' && data.verificationNote
+        ? ` Reason: ${data.verificationNote}`
+        : '';
+    const approved = data.verification === 'APPROVED';
+    const notices: Notice[] = [
+      {
+        userId: ownerId,
+        category: 'DOCUMENT',
+        title: approved ? 'Driver approved' : 'Driver not approved',
+        body: approved
+          ? `iBanga approved ${name}. You can now assign them to any of your trucks.`
+          : `iBanga has not approved ${name}, so they cannot be assigned or run trips.${note}`,
+        href: `/dashboard/owner/drivers/${recordId}`,
+        searchText: name,
+      },
+    ];
+    if (typeof data.userId === 'string') {
+      notices.push({
+        userId: data.userId,
+        category: 'DOCUMENT',
+        title: approved
+          ? 'You are approved to drive with iBanga'
+          : 'Your driver approval needs attention',
+        body: approved
+          ? 'iBanga approved your driver profile. Trips your truck owner assigns to you now appear on your dashboard.'
+          : `iBanga has not approved your driver profile yet, so trips are not shown to you.${note} Check your documents on your profile.`,
+        href: approved ? '/dashboard/driver' : '/dashboard/driver/profile',
+      });
+    }
+    await notify(this.prisma, notices);
+  }
+
   private async updateDriverRecord(
+    actor: OperationsActor,
     recordId: string,
     existing: { ownerId: string | null; data: Prisma.JsonValue },
     dto: SaveOperationsRecordDto,
@@ -1803,6 +1856,20 @@ export class OperationsService {
     };
     if (typeof current.userId === 'string') data.userId = current.userId;
     if (typeof current.ref === 'string') data.ref = current.ref;
+    // Only an administrator approves a driver. An owner editing the profile keeps whatever the
+    // administrator decided; otherwise an owner could approve their own drivers.
+    if (actor.role !== UserRole.ADMIN) {
+      data.verification =
+        typeof current.verification === 'string'
+          ? current.verification
+          : 'NOT_SUBMITTED';
+      if (typeof current.verificationNote === 'string') {
+        data.verificationNote = current.verificationNote;
+      } else {
+        delete data.verificationNote;
+      }
+    }
+    const verificationChanged = data.verification !== current.verification;
     if (typeof current.joinedAt === 'string') data.joinedAt = current.joinedAt;
     if (existing.ownerId === null) {
       throw new BadRequestException('This driver has no registered owner.');
@@ -1874,6 +1941,9 @@ export class OperationsService {
           },
         });
       });
+      if (verificationChanged) {
+        await this.notifyDriverVerification(recordId, data, existing.ownerId);
+      }
       return updated.data;
     } catch (error) {
       if (
